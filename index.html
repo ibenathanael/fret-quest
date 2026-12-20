@@ -272,23 +272,29 @@ async function micOn(){
  try{
   const c=ctx();
   const st=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
-  const an=c.createAnalyser();an.fftSize=8192;an.smoothingTimeConstant=0;c.createMediaStreamSource(st).connect(an);
-  mic.an=an;mic.stream=st;mic.state='on';return true;
- }catch(e){mic.state='denied';return false}
+  if(c.state!=='running'){try{await c.resume()}catch(e){}}
+  // Safari only runs nodes that lead to the speakers, and can garbage-collect an unreferenced source,
+  // so keep a reference to the source and route the analyser into a silent gain on the destination.
+  const src=c.createMediaStreamSource(st),an=c.createAnalyser(),mute=c.createGain();
+  an.fftSize=8192;an.smoothingTimeConstant=0;mute.gain.value=0;
+  src.connect(an);an.connect(mute);mute.connect(c.destination);
+  mic.an=an;mic.src=src;mic.mute=mute;mic.stream=st;mic.state='on';return true;
+ }catch(e){mic.state='denied';mic.err=e&&e.name;return false}
 }
-function micOff(){if(mic.stream)mic.stream.getTracks().forEach(t=>t.stop());mic.an=null;mic.stream=null;if(mic.state==='on')mic.state='off'}
+function micOff(){if(mic.stream)mic.stream.getTracks().forEach(t=>t.stop());try{mic.src&&mic.src.disconnect();mic.mute&&mic.mute.disconnect()}catch(e){}mic.src=mic.mute=null;mic.an=null;mic.stream=null;if(mic.state==='on')mic.state='off'}
+let floor=.001;
+function gate(r){floor=r<floor?floor*.9+r*.1:floor*.999+r*.001;return r>Math.max(.0015,floor*2.5)}
 function rms(){mic.an.getFloatTimeDomainData(TD);let s=0;for(let i=4096;i<8192;i++)s+=TD[i]*TD[i];return Math.sqrt(s/4096)}
-function pitch(){ // autocorrelation on the latest 2048 samples (call rms() first)
- let b=TD.subarray(8192-2048);let n=b.length,r1=0,r2=n-1;
- for(let i=0;i<n/2;i++)if(Math.abs(b[i])<.2){r1=i;break}
- for(let i=1;i<n/2;i++)if(Math.abs(b[n-i])<.2){r2=n-i;break}
- b=b.slice(r1,r2);n=b.length;if(n<200)return -1;
- const c=new Float32Array(n);for(let i=0;i<n;i++){let s=0;for(let j=0;j<n-i;j++)s+=b[j]*b[j+i];c[i]=s}
- let d=0;while(d<n-1&&c[d]>c[d+1])d++;
- let mv=-1,mp=-1;for(let i=d;i<n;i++)if(c[i]>mv){mv=c[i];mp=i}
- if(mp<1||mp>=n-1)return -1;
- const x1=c[mp-1],x2=c[mp],x3=c[mp+1],a=(x1+x3-2*x2)/2,bb=(x3-x1)/2;
- return ac.sampleRate/(a?mp-bb/(2*a):mp);
+function pitch(){ // YIN pitch detection on the latest samples (call rms() first); returns Hz or -1
+ const sr=ac.sampleRate,W=2048,minL=Math.floor(sr/1100),maxL=Math.min(2048,Math.ceil(sr/60));
+ const b=TD.subarray(8192-W-maxL),d=new Float32Array(maxL+1);
+ for(let t=1;t<=maxL;t++){let s=0;for(let j=0;j<W;j++){const x=b[j]-b[j+t];s+=x*x}d[t]=s}
+ let run=0;d[0]=1;for(let t=1;t<=maxL;t++){run+=d[t];d[t]=run?d[t]*t/run:1}
+ let tau=-1;
+ for(let t=minL;t<maxL;t++){if(d[t]<.15){while(t+1<maxL&&d[t+1]<d[t])t++;tau=t;break}}
+ if(tau<0){let m=1,mt=-1;for(let t=minL;t<maxL;t++)if(d[t]<m){m=d[t];mt=t}if(m<.35)tau=mt;else return -1}
+ const x1=d[tau-1],x2=d[tau],x3=d[tau+1],den=x1+x3-2*x2;
+ return sr/(den>0?tau+(x1-x3)/(2*den):tau);
 }
 function chordScore(k){ // share of spectral energy that lands on the chord's notes
  mic.an.getFloatFrequencyData(FD);const bw=ac.sampleRate/8192,ch=new Float32Array(12);let tot=0;
@@ -303,9 +309,9 @@ function chordListener(getChord,onLevel,onHit){
  return ()=>{
   const now=performance.now(),dt=(now-last)/1000;last=now;
   const r=rms();
-  if(r>.012){ema=ema*.75+chordScore(getChord())*.25}else ema*=.85;
+  if(gate(r)){ema=ema*.75+chordScore(getChord())*.25}else ema*=.85;
   const match=ema>.6;
-  onLevel(Math.min(1,r*12),match);
+  onLevel(Math.min(1,Math.sqrt(r)*4),match);
   if(cool>0){cool-=dt;return}
   if(match){hold+=dt;if(hold>.35){hold=0;cool=1.1;ema=0;onHit()}}else hold=Math.max(0,hold-dt);
  };
@@ -482,6 +488,7 @@ function tunerHTML(mission){return `<div class="tuner">
  <div class="tnote" id="tnote">–</div>
  <div class="meter" aria-hidden="true"><div class="mid"></div><div class="mark" id="tmark"></div></div>
  <p class="thint" id="thint">Tap Listen, then pluck one string.</p>
+ <div class="listen" id="lsn" hidden style="max-width:440px;margin:0 auto"><span class="small">Mic</span><div class="lvl"><i id="lv"></i></div></div>
  <div class="strings">${OPEN.map((m,i)=>`<button class="sbtn" data-act="ref" data-i="${i}" id="s${i}"><b>${NOTE[m%12]}</b><small>${SNUM[i]}</small></button>`).join('')}</div>
  <p class="small">Tap a string above to hear the note it should be.</p>
  <div class="row center" style="margin-top:10px"><button class="btn big" data-act="listen" id="listenBtn">Listen</button>${mission?'<button class="btn big hot" data-act="finish">I\'m tuned</button>':''}</div>
@@ -489,12 +496,14 @@ function tunerHTML(mission){return `<div class="tuner">
 function startTuner(){
  micOn().then(ok=>{
   if(!ok){$('#micnote').innerHTML=micNote();$('#thint').textContent='Tap a string to hear it, then turn its peg until yours sounds the same.';return}
-  $('#listenBtn').hidden=true;$('#thint').textContent='Pluck a string…';
-  const hist=[];let inT=0,last=performance.now(),frame=0;
+  $('#listenBtn').hidden=true;$('#lsn').hidden=false;$('#thint').textContent='Pluck a string…';
+  const hist=[];let inT=0,last=performance.now(),frame=0,heard=0,quiet=0;
   runLoop(()=>{
    if(!mic.an||(frame++&1))return;
    const now=performance.now(),dt=(now-last)/1000;last=now;
-   const r=rms();if(r<.008){hist.length=0;inT=0;return}
+   const r=rms(),lv=$('#lv');if(lv)lv.style.width=Math.min(100,Math.sqrt(r)*400)+'%';
+   if(r>1e-5)heard=1;else if((quiet+=dt)>3&&!heard)$('#thint').textContent='The mic is sending silence. Check that no other app is using it, then close and reopen the tuner.';
+   if(!gate(r)){hist.length=0;inT=0;return}
    const f=pitch();if(f<60||f>1100)return;
    hist.push(f);if(hist.length>5)hist.shift();
    const med=[...hist].sort((x,y)=>x-y)[hist.length>>1],midi=69+12*Math.log2(med/440);
